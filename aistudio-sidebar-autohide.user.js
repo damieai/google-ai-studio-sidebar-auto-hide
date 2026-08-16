@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AI Studio 侧边栏自动隐藏 / Sidebar Auto-Hide
 // @namespace    https://github.com/yourname/aistudio-sidebar-autohide
-// @version      6.0.0
-// @description  隐藏 Google AI Studio 左右侧边栏。左栏隐藏后，顶部“Toggle navigation menu”按钮仍可随时点击来回展开/收起。右栏隐藏前锁定 Thinking=High、Grounding、URL context。行内样式实现，规避 Trusted Types / CSP。
+// @version      7.1.0
+// @description  隐藏 Google AI Studio 左右侧边栏；左栏隐藏后顶部菜单按钮仍可来回展开/收起。自动锁定 Thinking=High、Grounding、URL context，并自动在 System instructions 里选中指定模板（默认 search）后关闭面板。
 // @author       you
 // @match        https://aistudio.google.com/*
 // @grant        GM_setValue
@@ -20,12 +20,15 @@
     right: ['ms-right-side-panel', 'ms-run-settings', 'ms-sliding-right-panel'],
   };
   const NAV_TOGGLE = 'button[aria-label="Toggle navigation menu"]';
+  const SI_CARD    = 'button.system-instructions-card, button[aria-label="System instructions"]';
+  const SI_PANEL   = 'ms-system-instructions';
 
   const STORE_KEY = 'aish_settings';
   const DEFAULTS = {
-    left: 'hide', right: 'hide',                 // 仅 'show' | 'hide'
+    left: 'hide', right: 'hide',
     leftSel: '', rightSel: '',
     lockThinkingHigh: true, lockGrounding: true, lockUrlContext: true,
+    lockSystemInstruction: true, siTemplate: 'search',
     launcher: null, panelOpen: false,
   };
 
@@ -34,17 +37,19 @@
     set(o) { try { if (typeof GM_setValue === 'function') GM_setValue(STORE_KEY, o); else localStorage.setItem(STORE_KEY, JSON.stringify(o)); } catch (e) {} },
   };
   const settings = store.get(DEFAULTS);
-  // 旧版本可能存了 'auto'，迁移为 'hide'
   if (settings.left === 'auto') settings.left = 'hide';
   if (settings.right === 'auto') settings.right = 'hide';
   const save = () => store.set(settings);
 
   const resolved = { left: null, right: null };
-  let leftUserShow = false;   // 隐藏模式下，用户是否通过顶部按钮临时展开了左栏
+  let leftUserShow = false;
 
-  const setStyle = (el, obj) => { for (const k in obj) el.style.setProperty(k, obj[k], 'important'); };
+  const setStyle = (el, o) => { for (const k in o) el.style.setProperty(k, o[k], 'important'); };
   const CTRL_PROPS = ['display', 'position', 'top', 'bottom', 'left', 'right', 'width', 'height', 'z-index', 'transition', 'transform', 'box-shadow'];
   const clearStyle = (el) => CTRL_PROPS.forEach((p) => el.style.removeProperty(p));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 归一化文本：AI Studio 的选项里含不间断空格(\u00a0)
+  const norm = (s) => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
 
   /* ===== 识别侧栏 ===== */
   function detectByGeometry(side) {
@@ -77,7 +82,7 @@
     if (titleText) {
       const titles = [...document.querySelectorAll('.item-description-title, h3')];
       for (const h of titles) {
-        if (h.textContent.trim().toLowerCase() === titleText.toLowerCase()) {
+        if (norm(h.textContent) === norm(titleText)) {
           const item = h.closest('.settings-item') || (h.parentElement && h.parentElement.parentElement);
           const b = item && item.querySelector('mat-slide-toggle button');
           if (b) return b;
@@ -112,20 +117,117 @@
       setTimeout(() => {
         const opts = document.querySelectorAll('.cdk-overlay-pane mat-option, .cdk-overlay-pane .mat-mdc-option, mat-option');
         let done = false;
-        for (const o of opts) { if (o.textContent.trim().toLowerCase() === 'high') { o.click(); done = true; break; } }
+        for (const o of opts) { if (norm(o.textContent) === 'high') { o.click(); done = true; break; } }
         if (!done) for (const o of opts) { if (/high/i.test(o.textContent)) { o.click(); break; } }
         setTimeout(() => { thinkBusy = false; }, 500);
       }, 220);
     }
     return 'pending';
   }
+
+  /* ===== System instructions：选中指定模板后关闭面板 ===== */
+  let siDone = false, siBusy = false, siNote = '未开始';
+
+  const siCard = () => [...document.querySelectorAll(SI_CARD)].find((b) => !b.closest('mat-dialog-container')) || document.querySelector(SI_CARD);
+  const siPanel = () => document.querySelector(SI_PANEL);
+  function siCurrentTemplate() {
+    const p = siPanel(); if (!p) return null;
+    const sel = p.querySelector('mat-select');
+    const v = sel && sel.querySelector('.mat-mdc-select-min-line, .mat-mdc-select-value-text');
+    return v ? norm(v.textContent) : null;
+  }
+
+  // 面板其实是个 mat-dialog，关闭要用它自己的关闭按钮 / Esc / backdrop，
+  // 点外面那张 card 是打开用的，关不掉对话框。
+  function siCloseButton() {
+    const dlg = document.querySelector('mat-dialog-container');
+    if (!dlg) return null;
+    const byLabel = dlg.querySelector('button[aria-label="关闭面板"], button[aria-label="Close panel"], button[aria-label*="关闭"], button[aria-label*="Close" i]');
+    if (byLabel) return byLabel;
+    // 兜底：图标文字为 close 的按钮
+    return [...dlg.querySelectorAll('button')].find((b) => norm(b.textContent) === 'close') || null;
+  }
+
+  async function siClosePanel() {
+    for (let i = 0; i < 4 && siPanel(); i++) {
+      const btn = siCloseButton();
+      if (btn) { btn.click(); }
+      else {
+        // Esc 关闭 mat-dialog
+        const dlg = document.querySelector('mat-dialog-container') || document;
+        const opt = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+        dlg.dispatchEvent(new KeyboardEvent('keydown', opt));
+        document.dispatchEvent(new KeyboardEvent('keydown', opt));
+        await sleep(200);
+        if (siPanel()) { const bd = document.querySelector('.cdk-overlay-backdrop-showing'); if (bd) bd.click(); }
+      }
+      await sleep(320);
+    }
+    return !siPanel();
+  }
+
+  async function applySystemInstruction() {
+    if (siBusy || siDone || !settings.lockSystemInstruction) return;
+    const target = norm(settings.siTemplate);
+    if (!target) { siDone = true; siNote = '未设置模板名'; return; }
+    const card = siCard();
+    if (!card) { siNote = '等待 System instructions 按钮出现'; return; }  // 下次 tick 再试
+
+    siBusy = true;
+    try {
+      // 1) 打开面板
+      if (!siPanel()) { card.click(); await sleep(420); }
+      if (!siPanel()) { siNote = '❌ 打不开面板'; siDone = true; return; }
+
+      // 2) 已经是目标模板 → 直接关掉
+      if (siCurrentTemplate() === target) { const ok = await siClosePanel(); siNote = '✅ 已是「' + settings.siTemplate + '」' + (ok ? '，面板已关闭' : '，⚠️面板未关闭'); siDone = true; return; }
+
+      // 3) 展开模板下拉
+      const sel = siPanel().querySelector('mat-select');
+      if (!sel) { await siClosePanel(); siNote = '❌ 找不到模板下拉'; siDone = true; return; }
+      sel.click();
+      await sleep(380);
+
+      // 4) 选中目标项
+      const opts = [...document.querySelectorAll('.cdk-overlay-pane mat-option, mat-option')];
+      let opt = opts.find((o) => norm(o.textContent) === target);
+      if (!opt) opt = opts.find((o) => norm(o.textContent).includes(target) && !norm(o.textContent).includes('create new'));
+      if (opt) {
+        opt.click();
+        await sleep(500);
+        siNote = '✅ 已选中「' + settings.siTemplate + '」';
+      } else {
+        // 没找到就关掉下拉，别把界面卡在展开状态
+        const bd = document.querySelector('.cdk-overlay-backdrop-showing');
+        if (bd) bd.click(); else document.body.click();
+        await sleep(250);
+        siNote = '❌ 下拉里没有「' + settings.siTemplate + '」：' + opts.map((o) => o.textContent.trim()).join(' / ').slice(0, 80);
+      }
+
+      // 5) 关闭面板
+      const closed = await siClosePanel();
+      if (!closed) siNote += '（⚠️ 面板未能关闭）';
+      else if (siNote.startsWith('✅')) siNote += '，面板已关闭';
+      siDone = true;
+    } catch (e) {
+      console.error('[AI Studio] 系统指令设置出错', e);
+      siNote = '❌ 出错，见 Console';
+      siDone = true;
+    } finally {
+      siBusy = false;
+    }
+  }
+
+  // 锁定期间是否需要右栏可见（下拉/面板都需要真实交互）
   function lockNeedsUI() {
+    if (settings.lockSystemInstruction && !siDone) return true;
     if (rightLocked || !lockingActive()) return false;
     if (settings.lockThinkingHigh && thinkingIsHigh() === false) return true;
     if (settings.lockGrounding) { const b = findToggle(['Grounding with Google Search'], 'Grounding with Google Search'); if (b && b.getAttribute('aria-checked') !== 'true') return true; }
     if (settings.lockUrlContext) { const b = findToggle(['Browse the url context', 'URL context'], 'URL context'); if (b && b.getAttribute('aria-checked') !== 'true') return true; }
     return false;
   }
+
   function ensureLock() {
     if (rightLocked || !lockingActive()) return;
     if (!lockStart) { lockStart = Date.now(); lockPath = location.pathname; }
@@ -143,15 +245,12 @@
     if (!el) return;
 
     if (side === 'left') {
-      // 隐藏模式：若用户用顶部按钮展开了，则显示完整侧栏，否则隐藏
       if (settings.left === 'hide' && !leftUserShow) setStyle(el, { display: 'none' });
       else clearStyle(el);
       return;
     }
-
-    // 右栏
     let mode = settings.right;
-    if (lockNeedsUI()) mode = 'show';   // 锁定进行中需要可见时临时显示
+    if (lockNeedsUI()) mode = 'show';
     if (mode === 'hide') setStyle(el, { display: 'none' });
     else clearStyle(el);
   }
@@ -160,24 +259,29 @@
     const nL = resolveSide('left'), nR = resolveSide('right');
     if (nL) resolved.left = nL;
     if (nR) resolved.right = nR;
-    if (rightLocked && location.pathname !== lockPath) { rightLocked = false; lockStart = 0; }
+    // 切换对话后全部重新执行
+    if (location.pathname !== lockPath) {
+      if (rightLocked || siDone) { rightLocked = false; lockStart = 0; siDone = false; siNote = '未开始'; }
+      lockPath = location.pathname;
+    }
     if (lockingActive()) ensureLock();
+    if (settings.lockSystemInstruction && !siDone) applySystemInstruction();
     applyOne('left');
     applyOne('right');
     updatePanelUI();
   }
 
-  /* ===== 接管顶部“Toggle navigation menu”按钮（隐藏模式下，来回切换都有效）===== */
+  /* ===== 接管顶部菜单按钮 ===== */
   document.addEventListener('click', (e) => {
     const t = e.target;
     const btn = t && t.closest ? t.closest(NAV_TOGGLE) : null;
     if (!btn) return;
-    if (settings.left !== 'hide') return;       // 显示模式：放行，按钮恢复原生功能
+    if (settings.left !== 'hide') return;
     e.preventDefault();
-    e.stopImmediatePropagation();               // 拦掉原生折叠，避免展开成细条
-    leftUserShow = !leftUserShow;               // 我隐藏 ↔ 我显示完整侧栏
+    e.stopImmediatePropagation();
+    leftUserShow = !leftUserShow;
     applyOne('left');
-  }, true);                                      // 捕获阶段，先于 Angular 处理
+  }, true);
 
   /* ===== 悬浮 UI ===== */
   const ui = document.createElement('div');
@@ -200,7 +304,7 @@
   ui.appendChild(launcher);
 
   const panel = document.createElement('div');
-  setStyle(panel, { position: 'fixed', width: '244px', padding: '14px', background: '#1b1b29', color: '#e6e6f0', border: '1px solid rgba(255,255,255,.12)', 'border-radius': '14px', 'box-shadow': '0 12px 40px rgba(0,0,0,.5)', display: 'none', 'font-family': FONT, 'box-sizing': 'border-box' });
+  setStyle(panel, { position: 'fixed', width: '250px', padding: '14px', background: '#1b1b29', color: '#e6e6f0', border: '1px solid rgba(255,255,255,.12)', 'border-radius': '14px', 'box-shadow': '0 12px 40px rgba(0,0,0,.5)', display: 'none', 'font-family': FONT, 'box-sizing': 'border-box' });
   ui.appendChild(panel);
 
   const title = document.createElement('div');
@@ -226,14 +330,13 @@
       setStyle(b, { flex: '1', border: '0', background: 'transparent', color: '#b8b8cc', 'font-size': '12px', padding: '7px 0', 'border-radius': '7px', cursor: 'pointer', 'font-family': FONT, transition: 'background .15s,color .15s' });
       b.addEventListener('click', () => {
         settings[side] = mode;
-        if (side === 'left') leftUserShow = false;   // 重新进入隐藏时从收起开始
+        if (side === 'left') leftUserShow = false;
         save(); tick();
       });
       seg.appendChild(b);
     });
     row.appendChild(seg);
     panel.appendChild(row);
-    return seg;
   }
   makeRow('left', '左侧栏（对话/历史）');
   makeRow('right', '右侧栏（模型/设置）');
@@ -241,7 +344,7 @@
   const lockBox = document.createElement('div');
   setStyle(lockBox, { 'margin-top': '4px', padding: '10px', background: '#11111b', 'border-radius': '9px' });
   const lockTitle = document.createElement('div');
-  lockTitle.textContent = '始终锁定（不论右栏模式）：';
+  lockTitle.textContent = '每次对话自动锁定：';
   setStyle(lockTitle, { 'font-size': '11px', color: '#a9a9c0', 'margin-bottom': '8px' });
   lockBox.appendChild(lockTitle);
   function makeCheck(key, label) {
@@ -249,13 +352,24 @@
     setStyle(wrap, { display: 'flex', 'align-items': 'center', gap: '8px', 'font-size': '12px', color: '#d6d6e6', cursor: 'pointer', 'margin-bottom': '6px' });
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!settings[key];
     setStyle(cb, { width: '15px', height: '15px', 'accent-color': '#4452d6', cursor: 'pointer' });
-    cb.addEventListener('change', () => { settings[key] = cb.checked; rightLocked = false; lockStart = 0; save(); tick(); });
+    cb.addEventListener('change', () => {
+      settings[key] = cb.checked;
+      rightLocked = false; lockStart = 0;
+      if (key === 'lockSystemInstruction') { siDone = false; siNote = '未开始'; }
+      save(); tick();
+    });
     const sp = document.createElement('span'); sp.textContent = label;
     wrap.appendChild(cb); wrap.appendChild(sp); lockBox.appendChild(wrap);
+    return sp;
   }
   makeCheck('lockThinkingHigh', 'Thinking level = High');
   makeCheck('lockGrounding', 'Grounding with Google Search');
   makeCheck('lockUrlContext', 'URL context');
+  const siLabel = makeCheck('lockSystemInstruction', '系统指令 = ' + settings.siTemplate);
+
+  const siStatus = document.createElement('div');
+  setStyle(siStatus, { 'font-size': '10.5px', color: '#6f6f88', 'margin-top': '2px', 'line-height': '1.5', 'word-break': 'break-all' });
+  lockBox.appendChild(siStatus);
   panel.appendChild(lockBox);
 
   const hint = document.createElement('div');
@@ -272,6 +386,8 @@
     });
     if (tagSpans.left)  tagSpans.left.textContent  = resolved.left  || '未找到';
     if (tagSpans.right) tagSpans.right.textContent = resolved.right || '未找到';
+    if (siLabel) siLabel.textContent = '系统指令 = ' + settings.siTemplate;
+    if (siStatus) siStatus.textContent = settings.lockSystemInstruction ? ('　' + siNote) : '';
   }
 
   /* ===== 定位 + 拖动 ===== */
@@ -284,7 +400,7 @@
     placePanel();
   }
   function placePanel() {
-    const pw = 244, ph = 320, gap = 10;
+    const pw = 250, ph = 380, gap = 10;
     let l = settings.launcher.left - pw + 44, t = settings.launcher.top - ph - gap;
     if (l < 8) l = settings.launcher.left;
     if (t < 8) t = settings.launcher.top + 44 + gap;
@@ -301,9 +417,15 @@
 
   /* ===== 菜单 ===== */
   if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('设置系统指令模板名称', () => {
+      const v = prompt('要自动选中的系统指令模板名称（需与下拉里的名字一致）:', settings.siTemplate);
+      if (v !== null) { settings.siTemplate = v.trim(); siDone = false; siNote = '未开始'; save(); tick(); }
+    });
+    GM_registerMenuCommand('立即重新应用右栏设置', () => { rightLocked = false; lockStart = 0; siDone = false; siNote = '未开始'; tick(); });
     GM_registerMenuCommand('诊断', () => {
       const g = findToggle(['Grounding with Google Search'], 'Grounding with Google Search');
       const u = findToggle(['Browse the url context', 'URL context'], 'URL context');
+      const opts = [...document.querySelectorAll(SI_PANEL + ' mat-select')].length;
       alert([
         `左 = ${resolved.left || '未找到'}`,
         `右 = ${resolved.right || '未找到'}`,
@@ -311,18 +433,23 @@
         `Thinking: ${thinkingSelect() ? (thinkingIsHigh() ? 'High' : '非High') : '未找到'}`,
         `Grounding: ${g ? (g.getAttribute('aria-checked') === 'true' ? '已开' : '关') : '未找到'}`,
         `URL context: ${u ? (u.getAttribute('aria-checked') === 'true' ? '已开' : '关') : '未找到'}`,
+        `System instructions 按钮: ${siCard() ? '找到' : '未找到'}`,
+        `SI 面板当前: ${siPanel() ? '打开（下拉 ' + opts + ' 个）' : '关闭'}`,
+        `SI 关闭按钮: ${siCloseButton() ? '找到' : '未找到（将用 Esc/backdrop）'}`,
+        `SI 目标模板: ${settings.siTemplate}`,
+        `SI 状态: ${siNote}`,
         `右栏锁定: ${rightLocked ? '已完成' : '处理中/未启用'}`,
       ].join('\n'));
     });
-    GM_registerMenuCommand('立即重新锁定右栏设置', () => { rightLocked = false; lockStart = 0; tick(); });
     GM_registerMenuCommand('设置左侧栏选择器（覆盖）', () => { const v = prompt('左侧栏 CSS 选择器（留空=自动）:', settings.leftSel || resolved.left || ''); if (v !== null) { settings.leftSel = v.trim(); resolved.left = null; save(); tick(); } });
     GM_registerMenuCommand('设置右侧栏选择器（覆盖）', () => { const v = prompt('右侧栏 CSS 选择器（留空=自动）:', settings.rightSel || resolved.right || ''); if (v !== null) { settings.rightSel = v.trim(); resolved.right = null; save(); tick(); } });
     GM_registerMenuCommand('重置悬浮球位置', () => { settings.launcher = null; placeLauncher(); save(); });
-    GM_registerMenuCommand('恢复默认设置', () => { Object.assign(settings, DEFAULTS, { launcher: null }); resolved.left = resolved.right = null; leftUserShow = false; rightLocked = false; lockStart = 0; placeLauncher(); tick(); save(); });
+    GM_registerMenuCommand('恢复默认设置', () => { Object.assign(settings, DEFAULTS, { launcher: null }); resolved.left = resolved.right = null; leftUserShow = false; rightLocked = false; lockStart = 0; siDone = false; siNote = '未开始'; placeLauncher(); tick(); save(); });
   }
 
   /* ===== 启动 ===== */
   placeLauncher();
+  lockPath = location.pathname;
   tick();
   if (settings.panelOpen) { panel.style.setProperty('display', 'block', 'important'); placePanel(); updatePanelUI(); }
   let reTimer = null;
