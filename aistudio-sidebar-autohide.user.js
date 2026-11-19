@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AI Studio 侧边栏自动隐藏 / Sidebar Auto-Hide
 // @namespace    https://github.com/yourname/aistudio-sidebar-autohide
-// @version      7.1.0
-// @description  隐藏 Google AI Studio 左右侧边栏；左栏隐藏后顶部菜单按钮仍可来回展开/收起。自动锁定 Thinking=High、Grounding、URL context，并自动在 System instructions 里选中指定模板（默认 search）后关闭面板。
+// @version      7.2.0
+// @description  隐藏 Google AI Studio 左右侧边栏；左栏隐藏后顶部原生菜单按钮（Open navigation menu）仍可来回展开/收起，原生按钮消失时自动在原位补一个备用按钮。自动锁定 Thinking=High、Grounding、URL context，并自动在 System instructions 里选中指定模板（默认 search）后关闭面板。
 // @author       you
 // @match        https://aistudio.google.com/*
 // @grant        GM_setValue
@@ -19,7 +19,9 @@
     left:  ['ms-navbar-v2', 'ms-navbar-v', 'ms-navbar', 'ms-side-navigation'],
     right: ['ms-right-side-panel', 'ms-run-settings', 'ms-sliding-right-panel'],
   };
-  const NAV_TOGGLE = 'button[aria-label="Toggle navigation menu"]';
+  // 顶部汉堡按钮：AI Studio 改版后 aria-label 从 "Toggle navigation menu" 变成了 "Open navigation menu"，
+  // 用「包含 navigation menu」兼容 Open / Close / Toggle 各种写法。
+  const NAV_TOGGLE = 'button[aria-label*="navigation menu" i]';
   const SI_CARD    = 'button.system-instructions-card, button[aria-label="System instructions"]';
   const SI_PANEL   = 'ms-system-instructions';
 
@@ -47,6 +49,12 @@
   const setStyle = (el, o) => { for (const k in o) el.style.setProperty(k, o[k], 'important'); };
   const CTRL_PROPS = ['display', 'position', 'top', 'bottom', 'left', 'right', 'width', 'height', 'z-index', 'transition', 'transform', 'box-shadow'];
   const clearStyle = (el) => CTRL_PROPS.forEach((p) => el.style.removeProperty(p));
+  // 左栏「抽屉」内层 .nav-content 的强制样式（折叠态下它是 width:0 / translateX(-100%)，必须自己摆出来）
+  const NAV_INNER_PROPS = ['display', 'position', 'top', 'bottom', 'left', 'width', 'min-width', 'padding-left', 'padding-right', 'transform', 'z-index', 'box-shadow', 'overflow-y', 'visibility', 'opacity', 'background-color'];
+  const clearInner = (el) => el && NAV_INNER_PROPS.forEach((p) => el.style.removeProperty(p));
+  const navInner = (host) => host.querySelector('.nav-content') || host.firstElementChild;
+  // 原生汉堡按钮（排除侧栏内部自带的同名按钮）
+  const nativeToggle = () => [...document.querySelectorAll(NAV_TOGGLE)].find((b) => !b.closest('ms-navbar-v2, ms-navbar-v, ms-navbar') && b.getAttribute('data-aish') !== 'proxy') || null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // 归一化文本：AI Studio 的选项里含不间断空格(\u00a0)
   const norm = (s) => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -245,8 +253,22 @@
     if (!el) return;
 
     if (side === 'left') {
-      if (settings.left === 'hide' && !leftUserShow) setStyle(el, { display: 'none' });
-      else clearStyle(el);
+      const inner = navInner(el);
+      if (settings.left !== 'hide') {            // 「显示」：完全交还给页面原生逻辑
+        clearStyle(el); clearInner(inner);
+      } else if (!leftUserShow) {                // 隐藏：只藏外壳，不动 Angular 的折叠状态 → 原生按钮一直在
+        clearInner(inner); setStyle(el, { display: 'none' });
+      } else {                                   // 用户点了汉堡：把抽屉以浮层形式强制摆出来
+        clearStyle(el);
+        if (inner) setStyle(inner, {
+          // top 留出 60px：抽屉打开后左上角的汉堡按钮不被盖住，仍可再点一次收起
+          display: 'flex', position: 'fixed', top: '60px', bottom: '0', left: '0',
+          width: '240px', 'min-width': '240px', 'padding-left': '8px', 'padding-right': '8px',
+          transform: 'none', visibility: 'visible', opacity: '1', 'z-index': '1000',
+          'overflow-y': 'auto', 'box-shadow': '0 8px 32px rgba(0,0,0,.28)',
+          'background-color': 'var(--color-v3-surface-container, #fff)',
+        });
+      }
       return;
     }
     let mode = settings.right;
@@ -268,20 +290,68 @@
     if (settings.lockSystemInstruction && !siDone) applySystemInstruction();
     applyOne('left');
     applyOne('right');
+    updateProxy();
     updatePanelUI();
   }
 
   /* ===== 接管顶部菜单按钮 ===== */
+  // 要点：隐藏模式下拦截点击，不让它到达 Angular。这样页面原生的「侧栏已折叠」状态永远不变，
+  // 汉堡按钮（受 *ngIf 控制，只在折叠态渲染）就不会因为状态被翻转而消失；展开/收起由脚本自己的浮层负责。
+  const toggleLeft = (v) => { leftUserShow = typeof v === 'boolean' ? v : !leftUserShow; applyOne('left'); };
   document.addEventListener('click', (e) => {
     const t = e.target;
-    const btn = t && t.closest ? t.closest(NAV_TOGGLE) : null;
-    if (!btn) return;
-    if (settings.left !== 'hide') return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    leftUserShow = !leftUserShow;
-    applyOne('left');
+    if (!t || !t.closest) return;
+    const btn = t.closest(NAV_TOGGLE);
+    if (btn && settings.left === 'hide' && btn.getAttribute('data-aish') !== 'proxy') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toggleLeft();
+      return;
+    }
+    // 在抽屉里点了链接（新建对话/历史记录）后自动收起
+    if (leftUserShow && settings.left === 'hide' && t.closest('a[href]') && resolved.left && t.closest(resolved.left)) {
+      setTimeout(() => toggleLeft(false), 150);
+    }
   }, true);
+  // 点抽屉外部 → 收起（忽略悬浮球、CDK 弹层、汉堡按钮本身）
+  document.addEventListener('pointerdown', (e) => {
+    if (!leftUserShow || settings.left !== 'hide') return;
+    const p = e.composedPath();
+    const host = resolved.left && document.querySelector(resolved.left);
+    if (host && p.includes(host)) return;
+    if (p.includes(proxyBtn) || p.includes(ui)) return;
+    if (p.some((n) => n.matches && (n.matches(NAV_TOGGLE) || n.matches('.cdk-overlay-container')))) return;
+    toggleLeft(false);
+  }, true);
+
+  /* ===== 备用汉堡按钮：原生按钮不在时（页面刚加载 / 原生状态是展开 / 没有 ms-header 的页面）在原位补一个 ===== */
+  const proxyBtn = document.createElement('button');
+  proxyBtn.type = 'button';
+  proxyBtn.title = '展开/收起侧栏';
+  proxyBtn.setAttribute('aria-label', '展开/收起侧栏（脚本）');
+  proxyBtn.setAttribute('data-aish', 'proxy');
+  (() => {
+    const s = svgEl2('svg', { viewBox: '0 0 24 24', width: '22', height: '22', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' });
+    [7, 12, 17].forEach((y) => s.appendChild(svgEl2('line', { x1: '4', y1: String(y), x2: '20', y2: String(y) })));
+    proxyBtn.appendChild(s);
+    function svgEl2(tag, attrs) { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; }
+  })();
+  setStyle(proxyBtn, {
+    position: 'fixed', top: '10px', left: '12px', width: '44px', height: '44px', 'z-index': '1001',
+    display: 'none', 'align-items': 'center', 'justify-content': 'center', 'border-radius': '14px', cursor: 'pointer',
+    border: '1px solid rgba(128,128,128,.35)', background: 'var(--color-v3-surface, #fff)', color: 'var(--color-v3-on-surface, #1f1f1f)', padding: '0',
+  });
+  proxyBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); toggleLeft(); });
+  document.body.appendChild(proxyBtn);
+  let proxyMissSince = 0;
+  function updateProxy() {
+    const miss = settings.left === 'hide' && !nativeToggle();
+    if (!miss) proxyMissSince = 0;
+    else if (!proxyMissSince) proxyMissSince = Date.now();
+    // 缺失超过 1.5 秒才显示，避免页面加载/路由切换时闪一下
+    const show = miss && Date.now() - proxyMissSince > 1500;
+    proxyBtn.style.setProperty('display', show ? 'flex' : 'none', 'important');
+  }
 
   /* ===== 悬浮 UI ===== */
   const ui = document.createElement('div');
@@ -373,7 +443,7 @@
   panel.appendChild(lockBox);
 
   const hint = document.createElement('div');
-  hint.textContent = '左栏隐藏后，点顶部菜单按钮可随时展开/收起。悬浮球可拖动。';
+  hint.textContent = '左栏隐藏后，点左上角菜单按钮可随时展开/收起（原生按钮不在时会在原位补一个备用按钮）。悬浮球可拖动。';
   setStyle(hint, { 'font-size': '10.5px', color: '#6f6f88', 'margin-top': '12px', 'line-height': '1.5' });
   panel.appendChild(hint);
 
@@ -429,7 +499,9 @@
       alert([
         `左 = ${resolved.left || '未找到'}`,
         `右 = ${resolved.right || '未找到'}`,
-        `顶部菜单按钮: ${document.querySelector(NAV_TOGGLE) ? '找到' : '未找到'}`,
+        `顶部原生菜单按钮: ${nativeToggle() ? '找到（' + nativeToggle().getAttribute('aria-label') + '）' : '未找到（已启用备用按钮）'}`,
+        `左栏原生状态: ${(() => { const h = resolved.left && document.querySelector(resolved.left); const n = h && navInner(h); return n ? (n.classList.contains('collapsed') ? '折叠' : '展开') : '未知'; })()}`,
+        `脚本抽屉: ${leftUserShow ? '已展开' : '已收起'}`,
         `Thinking: ${thinkingSelect() ? (thinkingIsHigh() ? 'High' : '非High') : '未找到'}`,
         `Grounding: ${g ? (g.getAttribute('aria-checked') === 'true' ? '已开' : '关') : '未找到'}`,
         `URL context: ${u ? (u.getAttribute('aria-checked') === 'true' ? '已开' : '关') : '未找到'}`,
